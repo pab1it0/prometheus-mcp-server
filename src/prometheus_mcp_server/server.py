@@ -142,6 +142,8 @@ class PrometheusConfig:
     url: str
     url_ssl_verify: bool = True
     disable_prometheus_links: bool = False
+    # Add an ISO-8601 UTC time after each sample of vector and matrix results
+    iso_times: bool = False
     # Optional credentials
     username: Optional[str] = None
     password: Optional[str] = None
@@ -162,6 +164,7 @@ config = PrometheusConfig(
     url=os.environ.get("PROMETHEUS_URL", ""),
     url_ssl_verify=os.environ.get("PROMETHEUS_URL_SSL_VERIFY", "True").lower() in ("true", "1", "yes"),
     disable_prometheus_links=os.environ.get("PROMETHEUS_DISABLE_LINKS", "False").lower() in ("true", "1", "yes"),
+    iso_times=os.environ.get("PROMETHEUS_ISO_TIMES", "False").lower() in ("true", "1", "yes"),
     username=os.environ.get("PROMETHEUS_USERNAME", ""),
     password=os.environ.get("PROMETHEUS_PASSWORD", ""),
     token=os.environ.get("PROMETHEUS_TOKEN", ""),
@@ -177,6 +180,50 @@ config = PrometheusConfig(
     custom_headers=json.loads(os.environ.get("PROMETHEUS_CUSTOM_HEADERS")) if os.environ.get("PROMETHEUS_CUSTOM_HEADERS") else None,
     request_timeout=int(os.environ.get("PROMETHEUS_REQUEST_TIMEOUT", "30")),
 )
+
+def _iso_time(ts: Any) -> Optional[str]:
+    """Format a sample time (Unix seconds) as ISO-8601 UTC, truncated to the second.
+
+    For example 2026-12-08T17:04:00Z. Returns None for a time that can't be shown,
+    such as one past the year 9999, so the option never turns a successful query
+    into an error.
+    """
+    try:
+        when = datetime.fromtimestamp(float(ts), tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    return when.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _with_iso_time(sample: Any) -> Any:
+    """Add the ISO-8601 time to a [unix, value] sample that doesn't have one yet."""
+    if isinstance(sample, list) and len(sample) == 2:
+        iso = _iso_time(sample[0])
+        if iso is not None:
+            return [*sample, iso]
+    return sample
+
+
+def with_iso_times(result: Any) -> Any:
+    """Add an ISO-8601 UTC time after each sample of a vector or matrix result.
+
+    Unix times are easy to misread, for people and language models alike, so with
+    PROMETHEUS_ISO_TIMES each float or native histogram sample becomes
+    [unix, value, iso_time]. Scalar and string results are left as they are.
+    """
+    if not isinstance(result, list):
+        return result
+    for series in result:
+        if not isinstance(series, dict):
+            continue
+        for key in ("value", "histogram"):
+            if key in series:
+                series[key] = _with_iso_time(series[key])
+        for key in ("values", "histograms"):
+            if isinstance(series.get(key), list):
+                series[key] = [_with_iso_time(sample) for sample in series[key]]
+    return result
+
 
 def get_prometheus_auth():
     """Get authentication for Prometheus based on provided credentials."""
@@ -308,7 +355,7 @@ async def execute_query(query: str, time: Optional[str] = None) -> Dict[str, Any
 
     result = {
         "resultType": data["resultType"],
-        "result": data["result"]
+        "result": with_iso_times(data["result"]) if config.iso_times else data["result"]
     }
 
     if not config.disable_prometheus_links:
@@ -413,7 +460,7 @@ async def execute_range_query(query: str, start: str, end: str, step: str, ctx: 
 
     result = {
         "resultType": data["resultType"],
-        "result": data["result"]
+        "result": with_iso_times(data["result"]) if config.iso_times else data["result"]
     }
 
     if not config.disable_prometheus_links:
