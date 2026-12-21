@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 import sys
 import dotenv
-from prometheus_mcp_server.server import mcp, config, TransportType
+from prometheus_mcp_server.server import mcp, config, TransportType, list_available_clusters, DEFAULT_CLUSTER
 from prometheus_mcp_server.logging_config import setup_logging
 
 # Initialize structured logging
@@ -57,7 +57,9 @@ def setup_environment():
         "Prometheus configuration validated",
         server_url=config.url,
         authentication=auth_method,
-        org_id=config.org_id if config.org_id else None
+        org_id=config.org_id if config.org_id else None,
+        default_cluster=DEFAULT_CLUSTER,
+        available_clusters=list_available_clusters()
     )
     
     return True

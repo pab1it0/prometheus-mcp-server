@@ -28,12 +28,25 @@ mcp = FastMCP(mcp_name)
 
 # Cache for metrics list to improve completion performance
 _metrics_cache = {"data": None, "timestamp": 0}
+_cluster_metrics_caches: Dict[str, Dict[str, Any]] = {}
 _CACHE_TTL = 300  # 5 minutes
 
-def clear_metrics_cache():
+def _get_cache_bucket(cluster: Optional[str] = None) -> Dict[str, Any]:
+    """Return the metrics cache bucket for the given cluster (or default)."""
+    if not cluster or cluster.strip().lower() == DEFAULT_CLUSTER:
+        return _metrics_cache
+    return _cluster_metrics_caches.setdefault(cluster.strip().lower(), {"data": None, "timestamp": 0})
+
+def clear_metrics_cache(cluster: Optional[str] = None):
     """Reset the metrics cache, forcing the next fetch to hit Prometheus."""
-    _metrics_cache["data"] = None
-    _metrics_cache["timestamp"] = 0
+    if cluster is None:
+        _metrics_cache["data"] = None
+        _metrics_cache["timestamp"] = 0
+        _cluster_metrics_caches.clear()
+        return
+    bucket = _get_cache_bucket(cluster)
+    bucket["data"] = None
+    bucket["timestamp"] = 0
 
 # Get logger instance
 logger = get_logger()
@@ -51,33 +64,42 @@ logger = get_logger()
         "openWorldHint": True
     }
 )
-async def health_check() -> Dict[str, Any]:
+async def health_check(cluster: Optional[str] = None) -> Dict[str, Any]:
     """Return health status of the MCP server and Prometheus connection.
+
+    Args:
+        cluster: Optional cluster name to check (e.g., 'prod', 'tools'). Defaults to checking the default cluster (and all configured extra clusters).
 
     Returns:
         Health status including service information, configuration, and connectivity
     """
     try:
+        target_config = resolve_cluster_config(cluster) if cluster else config
         health_status = {
             "status": "healthy",
             "service": "prometheus-mcp-server",
-            "version": "1.6.0",
+            "version": "1.7.0",
             "timestamp": datetime.utcnow().isoformat(),
             "transport": config.mcp_server_config.mcp_server_transport if config.mcp_server_config else "stdio",
             "configuration": {
-                "prometheus_url_configured": bool(config.url),
-                "authentication_configured": bool(config.username or config.token or config.client_cert),
-                "org_id_configured": bool(config.org_id)
+                "prometheus_url_configured": bool(target_config.url),
+                "authentication_configured": bool(target_config.username or target_config.token or target_config.client_cert),
+                "org_id_configured": bool(target_config.org_id)
             }
         }
-        
+        if cluster:
+            health_status["cluster"] = cluster.strip().lower()
+
         # Test Prometheus connectivity if configured
-        if config.url:
+        if target_config.url:
             try:
                 # Quick connectivity test
-                make_prometheus_request("query", params={"query": "up", "time": str(int(time.time()))})
+                if cluster:
+                    make_prometheus_request("query", params={"query": "up", "time": str(int(time.time()))}, cluster=cluster)
+                else:
+                    make_prometheus_request("query", params={"query": "up", "time": str(int(time.time()))})
                 health_status["prometheus_connectivity"] = "healthy"
-                health_status["prometheus_url"] = config.url
+                health_status["prometheus_url"] = target_config.url
             except Exception as e:
                 health_status["prometheus_connectivity"] = "unhealthy"
                 health_status["prometheus_error"] = str(e)
@@ -85,7 +107,31 @@ async def health_check() -> Dict[str, Any]:
         else:
             health_status["status"] = "unhealthy"
             health_status["error"] = "PROMETHEUS_URL not configured"
-        
+
+        if not cluster and cluster_configs:
+            health_status["default_cluster"] = DEFAULT_CLUSTER
+            health_status["available_clusters"] = list_available_clusters()
+            clusters_health: Dict[str, Any] = {}
+            for cluster_name, cluster_cfg in sorted(cluster_configs.items()):
+                if cluster_name == DEFAULT_CLUSTER:
+                    continue
+                try:
+                    make_prometheus_request("query", params={"query": "up", "time": str(int(time.time()))}, cluster=cluster_name)
+                    clusters_health[cluster_name] = {
+                        "connectivity": "healthy",
+                        "prometheus_url": cluster_cfg.url,
+                    }
+                except Exception as e:
+                    clusters_health[cluster_name] = {
+                        "connectivity": "unhealthy",
+                        "prometheus_url": cluster_cfg.url,
+                        "error": str(e),
+                    }
+                    if health_status["status"] == "healthy":
+                        health_status["status"] = "degraded"
+            if clusters_health:
+                health_status["clusters"] = clusters_health
+
         logger.info("Health check completed", status=health_status["status"])
         return health_status
         
@@ -167,25 +213,89 @@ config = PrometheusConfig(
     request_timeout=int(os.environ.get("PROMETHEUS_REQUEST_TIMEOUT", "30")),
 )
 
-def get_prometheus_auth():
+DEFAULT_CLUSTER = os.environ.get("PROMETHEUS_DEFAULT_CLUSTER", "prod").strip().lower() or "prod"
+
+def _parse_bool_env(value: Optional[str], default: bool) -> bool:
+    """Parse a boolean environment variable, falling back to default when unset."""
+    if value is None or value == "":
+        return default
+    return value.lower() in ("true", "1", "yes")
+
+def load_cluster_configs(base_config: PrometheusConfig) -> Dict[str, PrometheusConfig]:
+    """Discover extra cluster configs from PROMETHEUS_CLUSTER_<NAME>_* environment variables."""
+    prefix_root = "PROMETHEUS_CLUSTER_"
+    suffix_url = "_URL"
+    discovered: Dict[str, PrometheusConfig] = {}
+    for env_key, url_value in sorted(os.environ.items()):
+        if not (env_key.startswith(prefix_root) and env_key.endswith(suffix_url)):
+            continue
+        raw_name = env_key[len(prefix_root):-len(suffix_url)]
+        if not raw_name or not url_value:
+            continue
+        cluster_name = raw_name.lower()
+        prefix = f"{prefix_root}{raw_name}_"
+        raw_headers = os.environ.get(f"{prefix}CUSTOM_HEADERS")
+        raw_timeout = os.environ.get(f"{prefix}REQUEST_TIMEOUT")
+        discovered[cluster_name] = PrometheusConfig(
+            url=url_value,
+            url_ssl_verify=_parse_bool_env(os.environ.get(f"{prefix}URL_SSL_VERIFY"), base_config.url_ssl_verify),
+            disable_prometheus_links=_parse_bool_env(os.environ.get(f"{prefix}DISABLE_LINKS"), base_config.disable_prometheus_links),
+            username=os.environ.get(f"{prefix}USERNAME", ""),
+            password=os.environ.get(f"{prefix}PASSWORD", ""),
+            token=os.environ.get(f"{prefix}TOKEN", ""),
+            org_id=os.environ.get(f"{prefix}ORG_ID", ""),
+            client_cert=os.environ.get(f"{prefix}CLIENT_CERT", "") or None,
+            client_key=os.environ.get(f"{prefix}CLIENT_KEY", "") or None,
+            mcp_server_config=base_config.mcp_server_config,
+            custom_headers=json.loads(raw_headers) if raw_headers else base_config.custom_headers,
+            request_timeout=int(raw_timeout) if raw_timeout else base_config.request_timeout,
+        )
+    return discovered
+
+cluster_configs: Dict[str, PrometheusConfig] = load_cluster_configs(config)
+
+def list_available_clusters() -> List[str]:
+    """Return sorted list of configured cluster names."""
+    names = set(cluster_configs.keys())
+    if config.url:
+        names.add(DEFAULT_CLUSTER)
+    return sorted(names)
+
+def resolve_cluster_config(cluster: Optional[str] = None) -> PrometheusConfig:
+    """Resolve a cluster name to its PrometheusConfig, defaulting to the primary config."""
+    if not cluster or not cluster.strip():
+        if not config.url and DEFAULT_CLUSTER in cluster_configs:
+            return cluster_configs[DEFAULT_CLUSTER]
+        return config
+    normalized = cluster.strip().lower()
+    if normalized in cluster_configs:
+        return cluster_configs[normalized]
+    if normalized == DEFAULT_CLUSTER:
+        return config
+    available = ", ".join(list_available_clusters()) or "none"
+    raise ValueError(f"Unknown cluster '{cluster}'. Available clusters: {available}")
+
+def get_prometheus_auth(target_config: Optional[PrometheusConfig] = None):
     """Get authentication for Prometheus based on provided credentials."""
-    if config.token:
-        return {"Authorization": f"Bearer {config.token}"}
-    elif config.username and config.password:
-        return requests.auth.HTTPBasicAuth(config.username, config.password)
+    cfg = target_config or config
+    if cfg.token:
+        return {"Authorization": f"Bearer {cfg.token}"}
+    elif cfg.username and cfg.password:
+        return requests.auth.HTTPBasicAuth(cfg.username, cfg.password)
     return None
 
-def make_prometheus_request(endpoint, params=None):
+def make_prometheus_request(endpoint, params=None, cluster: Optional[str] = None):
     """Make a request to the Prometheus API with proper authentication and headers."""
-    if not config.url:
-        logger.error("Prometheus configuration missing", error="PROMETHEUS_URL not set")
+    target_config = resolve_cluster_config(cluster)
+    if not target_config.url:
+        logger.error("Prometheus configuration missing", error="PROMETHEUS_URL not set", cluster=cluster)
         raise ValueError("Prometheus configuration is missing. Please set PROMETHEUS_URL environment variable.")
-    if not config.url_ssl_verify:
-        logger.warning("SSL certificate verification is disabled. This is insecure and should not be used in production environments.", endpoint=endpoint)
+    if not target_config.url_ssl_verify:
+        logger.warning("SSL certificate verification is disabled. This is insecure and should not be used in production environments.", endpoint=endpoint, cluster=cluster)
 
-    url = f"{config.url.rstrip('/')}/api/v1/{endpoint}"
-    url_ssl_verify = config.url_ssl_verify
-    auth = get_prometheus_auth()
+    url = f"{target_config.url.rstrip('/')}/api/v1/{endpoint}"
+    url_ssl_verify = target_config.url_ssl_verify
+    auth = get_prometheus_auth(target_config)
     headers = {}
 
     if isinstance(auth, dict):  # Token auth is passed via headers
@@ -193,25 +303,25 @@ def make_prometheus_request(endpoint, params=None):
         auth = None  # Clear auth for requests.get if it's already in headers
     
     # Add OrgID header if specified
-    if config.org_id:
-        headers["X-Scope-OrgID"] = config.org_id
+    if target_config.org_id:
+        headers["X-Scope-OrgID"] = target_config.org_id
 
-    if config.custom_headers:
-        headers.update(config.custom_headers)
+    if target_config.custom_headers:
+        headers.update(target_config.custom_headers)
 
     # Build client certificate tuple for mutual TLS authentication
     client_cert = None
-    if config.client_cert:
-        if config.client_key:
-            client_cert = (config.client_cert, config.client_key)
+    if target_config.client_cert:
+        if target_config.client_key:
+            client_cert = (target_config.client_cert, target_config.client_key)
         else:
-            client_cert = config.client_cert
+            client_cert = target_config.client_cert
 
     try:
-        logger.debug("Making Prometheus API request", endpoint=endpoint, url=url, params=params, headers=headers, timeout=config.request_timeout)
+        logger.debug("Making Prometheus API request", endpoint=endpoint, url=url, params=params, headers=headers, timeout=target_config.request_timeout, cluster=cluster)
 
         # Make the request with appropriate headers, auth, and timeout (DDoS protection)
-        response = requests.get(url, params=params, auth=auth, headers=headers, verify=url_ssl_verify, cert=client_cert, timeout=config.request_timeout)
+        response = requests.get(url, params=params, auth=auth, headers=headers, verify=url_ssl_verify, cert=client_cert, timeout=target_config.request_timeout)
 
         response.raise_for_status()
         result = response.json()
@@ -239,7 +349,7 @@ def make_prometheus_request(endpoint, params=None):
         logger.error("Unexpected error during Prometheus request", endpoint=endpoint, url=url, error=str(e), error_type=type(e).__name__)
         raise
 
-def get_cached_metrics() -> List[str]:
+def get_cached_metrics(cluster: Optional[str] = None) -> List[str]:
     """Get metrics list with caching to improve completion performance.
 
     This helper function is available for future completion support when
@@ -247,20 +357,24 @@ def get_cached_metrics() -> List[str]:
     internally to optimize repeated metric list requests.
     """
     current_time = time.time()
+    bucket = _get_cache_bucket(cluster)
 
     # snapshot for clarity
-    cached_data = _metrics_cache["data"]
-    cached_timestamp = _metrics_cache["timestamp"]
+    cached_data = bucket["data"]
+    cached_timestamp = bucket["timestamp"]
 
     if cached_data is not None and (current_time - cached_timestamp) < _CACHE_TTL:
-        logger.debug("Using cached metrics list", cache_age=current_time - cached_timestamp)
+        logger.debug("Using cached metrics list", cache_age=current_time - cached_timestamp, cluster=cluster)
         return cached_data
 
     # Fetch fresh metrics
-    data = make_prometheus_request("label/__name__/values")
-    _metrics_cache["data"] = data
-    _metrics_cache["timestamp"] = current_time
-    logger.debug("Refreshed metrics cache", metric_count=len(data))
+    if cluster is not None:
+        data = make_prometheus_request("label/__name__/values", cluster=cluster)
+    else:
+        data = make_prometheus_request("label/__name__/values")
+    bucket["data"] = data
+    bucket["timestamp"] = current_time
+    logger.debug("Refreshed metrics cache", metric_count=len(data), cluster=cluster)
     return data
 
 # Note: Argument completions will be added when FastMCP supports the completion
@@ -278,12 +392,13 @@ def get_cached_metrics() -> List[str]:
         "openWorldHint": True
     }
 )
-async def execute_query(query: str, time: Optional[str] = None) -> Dict[str, Any]:
+async def execute_query(query: str, time: Optional[str] = None, cluster: Optional[str] = None) -> Dict[str, Any]:
     """Execute an instant query against Prometheus.
 
     Args:
         query: PromQL query string
         time: Optional RFC3339 or Unix timestamp (default: current time)
+        cluster: Optional cluster name (e.g., 'prod', 'tools'). Defaults to the server's default cluster.
 
     Returns:
         Query result with type (vector, matrix, scalar, string) and values
@@ -292,20 +407,24 @@ async def execute_query(query: str, time: Optional[str] = None) -> Dict[str, Any
     if time:
         params["time"] = time
     
-    logger.info("Executing instant query", query=query, time=time)
-    data = make_prometheus_request("query", params=params)
+    logger.info("Executing instant query", query=query, time=time, cluster=cluster)
+    if cluster is not None:
+        data = make_prometheus_request("query", params=params, cluster=cluster)
+    else:
+        data = make_prometheus_request("query", params=params)
 
     result = {
         "resultType": data["resultType"],
         "result": data["result"]
     }
 
-    if not config.disable_prometheus_links:
+    target_config = resolve_cluster_config(cluster) if cluster is not None else config
+    if not target_config.disable_prometheus_links:
         from urllib.parse import urlencode
         ui_params = {"g0.expr": query, "g0.tab": "0"}
         if time:
             ui_params["g0.moment_input"] = time
-        prometheus_ui_link = f"{config.url.rstrip('/')}/graph?{urlencode(ui_params)}"
+        prometheus_ui_link = f"{target_config.url.rstrip('/')}/graph?{urlencode(ui_params)}"
         result["links"] = [{
             "href": prometheus_ui_link,
             "rel": "prometheus-ui",
@@ -314,6 +433,7 @@ async def execute_query(query: str, time: Optional[str] = None) -> Dict[str, Any
 
     logger.info("Instant query completed",
                 query=query,
+                cluster=cluster,
                 result_type=data["resultType"],
                 result_count=len(data["result"]) if isinstance(data["result"], list) else 1)
 
@@ -331,7 +451,7 @@ async def execute_query(query: str, time: Optional[str] = None) -> Dict[str, Any
         "openWorldHint": True
     }
 )
-async def execute_range_query(query: str, start: str, end: str, step: str, ctx: Context | None = None) -> Dict[str, Any]:
+async def execute_range_query(query: str, start: str, end: str, step: str, ctx: Context | None = None, cluster: Optional[str] = None) -> Dict[str, Any]:
     """Execute a range query against Prometheus.
 
     Args:
@@ -339,6 +459,7 @@ async def execute_range_query(query: str, start: str, end: str, step: str, ctx: 
         start: Start time as RFC3339 or Unix timestamp
         end: End time as RFC3339 or Unix timestamp
         step: Query resolution step width (e.g., '15s', '1m', '1h')
+        cluster: Optional cluster name (e.g., 'prod', 'tools'). Defaults to the server's default cluster.
 
     Returns:
         Range query result with type (usually matrix) and values over time
@@ -350,13 +471,16 @@ async def execute_range_query(query: str, start: str, end: str, step: str, ctx: 
         "step": step
     }
 
-    logger.info("Executing range query", query=query, start=start, end=end, step=step)
+    logger.info("Executing range query", query=query, start=start, end=end, step=step, cluster=cluster)
 
     # Report progress if context available
     if ctx:
         await ctx.report_progress(progress=0, total=100, message="Initiating range query...")
 
-    data = make_prometheus_request("query_range", params=params)
+    if cluster is not None:
+        data = make_prometheus_request("query_range", params=params, cluster=cluster)
+    else:
+        data = make_prometheus_request("query_range", params=params)
 
     # Report progress
     if ctx:
@@ -367,7 +491,8 @@ async def execute_range_query(query: str, start: str, end: str, step: str, ctx: 
         "result": data["result"]
     }
 
-    if not config.disable_prometheus_links:
+    target_config = resolve_cluster_config(cluster) if cluster is not None else config
+    if not target_config.disable_prometheus_links:
         from urllib.parse import urlencode
         ui_params = {
             "g0.expr": query,
@@ -375,7 +500,7 @@ async def execute_range_query(query: str, start: str, end: str, step: str, ctx: 
             "g0.range_input": f"{start} to {end}",
             "g0.step_input": step
         }
-        prometheus_ui_link = f"{config.url.rstrip('/')}/graph?{urlencode(ui_params)}"
+        prometheus_ui_link = f"{target_config.url.rstrip('/')}/graph?{urlencode(ui_params)}"
         result["links"] = [{
             "href": prometheus_ui_link,
             "rel": "prometheus-ui",
@@ -388,6 +513,7 @@ async def execute_range_query(query: str, start: str, end: str, step: str, ctx: 
 
     logger.info("Range query completed",
                 query=query,
+                cluster=cluster,
                 result_type=data["resultType"],
                 result_count=len(data["result"]) if isinstance(data["result"], list) else 1)
 
@@ -411,6 +537,7 @@ async def list_metrics(
     filter_pattern: Optional[str] = None,
     ctx: Context | None = None,
     refresh_cache: bool = False,
+    cluster: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Retrieve a list of all metric names available in Prometheus.
 
@@ -419,6 +546,7 @@ async def list_metrics(
         offset: Number of metrics to skip for pagination (default: 0)
         filter_pattern: Optional substring to filter metric names (case-insensitive)
         refresh_cache: Force a cache refresh to pick up newly scraped metrics (default: False)
+        cluster: Optional cluster name (e.g., 'prod', 'tools'). Defaults to the server's default cluster.
 
     Returns:
         Dictionary containing:
@@ -428,16 +556,22 @@ async def list_metrics(
         - offset: Current offset
         - has_more: Whether more metrics are available
     """
-    logger.info("Listing available metrics", limit=limit, offset=offset, filter_pattern=filter_pattern, refresh_cache=refresh_cache)
+    logger.info("Listing available metrics", limit=limit, offset=offset, filter_pattern=filter_pattern, refresh_cache=refresh_cache, cluster=cluster)
 
     # Report progress if context available
     if ctx:
         await ctx.report_progress(progress=0, total=100, message="Fetching metrics list...")
 
     if refresh_cache:
-        clear_metrics_cache()
+        if cluster is not None:
+            clear_metrics_cache(cluster=cluster)
+        else:
+            clear_metrics_cache()
 
-    data = get_cached_metrics()
+    if cluster is not None:
+        data = get_cached_metrics(cluster=cluster)
+    else:
+        data = get_cached_metrics()
 
     if ctx:
         await ctx.report_progress(progress=50, total=100, message=f"Processing {len(data)} metrics...")
@@ -555,6 +689,7 @@ async def get_metric_metadata(
     filter_pattern: Optional[str] = None,
     limit: Optional[int] = None,
     offset: int = 0,
+    cluster: Optional[str] = None,
 ) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
     """Get metadata for one metric or bulk metadata for all metrics.
 
@@ -563,15 +698,19 @@ async def get_metric_metadata(
         filter_pattern: Optional substring filter on metric name and descriptions.
         limit: Maximum number of metrics to return in bulk mode.
         offset: Number of metrics to skip in bulk mode.
+        cluster: Optional cluster name (e.g., 'prod', 'tools'). Defaults to the server's default cluster.
 
     Returns:
         If metric is provided: list of metadata entries for that metric.
         If metric is not provided: dict with filtered metadata and pagination info.
     """
-    logger.info("Retrieving metric metadata", metric=metric, filter_pattern=filter_pattern, limit=limit, offset=offset)
+    logger.info("Retrieving metric metadata", metric=metric, filter_pattern=filter_pattern, limit=limit, offset=offset, cluster=cluster)
 
     params = {"metric": metric} if metric else None
-    raw_data = make_prometheus_request("metadata", params=params)
+    if cluster is not None:
+        raw_data = make_prometheus_request("metadata", params=params, cluster=cluster)
+    else:
+        raw_data = make_prometheus_request("metadata", params=params)
 
     metadata_by_metric = _normalize_metadata_map(raw_data)
 
@@ -630,14 +769,20 @@ async def get_metric_metadata(
         "openWorldHint": True
     }
 )
-async def get_targets() -> Dict[str, List[Dict[str, Any]]]:
+async def get_targets(cluster: Optional[str] = None) -> Dict[str, List[Dict[str, Any]]]:
     """Get information about all Prometheus scrape targets.
+
+    Args:
+        cluster: Optional cluster name (e.g., 'prod', 'tools'). Defaults to the server's default cluster.
 
     Returns:
         Dictionary with active and dropped targets information
     """
-    logger.info("Retrieving scrape targets information")
-    data = make_prometheus_request("targets")
+    logger.info("Retrieving scrape targets information", cluster=cluster)
+    if cluster is not None:
+        data = make_prometheus_request("targets", cluster=cluster)
+    else:
+        data = make_prometheus_request("targets")
     
     result = {
         "activeTargets": data["activeTargets"],
