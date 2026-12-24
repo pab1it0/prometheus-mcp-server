@@ -521,6 +521,24 @@ class TestCoerceMetadataEntries:
 class TestNormalizeMetadataMap:
     """Tests for _normalize_metadata_map edge cases."""
 
+    @pytest.mark.parametrize("name", ["data", "metadata"])
+    def test_metric_named_like_a_wrapper(self, name):
+        metrics = {name: [{"type": "counter", "help": "Events"}]}
+        assert _normalize_metadata_map(metrics) == metrics
+        metrics["up"] = [{"type": "gauge"}]
+        assert _normalize_metadata_map(metrics) == metrics
+
+    @pytest.mark.parametrize("key", ["data", "metadata"])
+    def test_wrapped_metric_map(self, key):
+        metrics = {"up": [{"type": "gauge"}]}
+        assert _normalize_metadata_map({key: metrics}) == metrics
+        assert _normalize_metadata_map({key: {"type": "gauge"}}) == {key: [{"type": "gauge"}]}
+
+    @pytest.mark.parametrize("key", ["data", "metadata"])
+    def test_wrapped_metric_list(self, key):
+        entry = {"metric": "up", "type": "gauge"}
+        assert _normalize_metadata_map({key: [entry]}) == {"up": [entry]}
+
     def test_skips_non_string_keys(self):
         """Non-string dict keys should be ignored."""
         data = {"up": [{"type": "gauge"}]}

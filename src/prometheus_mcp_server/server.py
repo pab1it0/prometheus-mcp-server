@@ -531,10 +531,19 @@ def _coerce_metadata_entries(value: Any) -> List[Dict[str, Any]]:
 def _normalize_metadata_map(raw_data: Any) -> Dict[str, List[Dict[str, Any]]]:
     """Normalize diverse metadata response shapes into {metric_name: [entries]}."""
     if isinstance(raw_data, dict):
-        if "metadata" in raw_data:
-            return _normalize_metadata_map(raw_data["metadata"])
-        if "data" in raw_data:
-            return _normalize_metadata_map(raw_data["data"])
+        for key in ("metadata", "data"):
+            value = raw_data.get(key)
+            # Prometheus metric names can also be "metadata" or "data".
+            # Only unwrap a nested map or a list of explicitly named metrics.
+            if isinstance(value, dict) and (
+                isinstance(value.get("metric"), str) or not isinstance(value.get("type"), str)
+            ):
+                return _normalize_metadata_map(value)
+            if isinstance(value, list) and any(
+                isinstance(entry, dict) and isinstance(entry.get("metric"), str)
+                for entry in value
+            ):
+                return _normalize_metadata_map(value)
 
         normalized: Dict[str, List[Dict[str, Any]]] = {}
         for metric_name, entries in raw_data.items():
